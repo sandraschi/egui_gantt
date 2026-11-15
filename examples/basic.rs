@@ -10,8 +10,11 @@
 //!
 //! Screenshot mode (used for the README and visual checks): set
 //! `EGUI_GANTT_SCREENSHOT=<file.bmp>`, optionally `EGUI_GANTT_FIXTURE=c`,
-//! `EGUI_GANTT_DARK=1` and `EGUI_GANTT_ZOOM=week|month`. The window saves one
-//! frame as a 24-bit BMP and exits.
+//! `EGUI_GANTT_DARK=1`, `EGUI_GANTT_ZOOM=week|month`, `EGUI_GANTT_SELECT=<id>`
+//! and `EGUI_GANTT_COLLAPSE=<id>`. The window saves one frame as a 24-bit BMP
+//! and exits.
+//!
+//! Edits are applied as proposed (a real app would reschedule first).
 
 use chrono::NaiveDate;
 use egui_gantt::{
@@ -154,14 +157,71 @@ struct Demo {
     last_event: String,
     screenshot: Option<String>,
     frames: u32,
+    model: GanttModel,
+    built_for: Option<(Fixture, bool, bool)>,
 }
 
 impl Demo {
-    fn model(&self) -> GanttModel {
-        match self.fixture {
-            Fixture::A => fixture_a(self.slip),
-            Fixture::C => fixture_c(self.closure),
+    /// Rebuild the fixture when a toggle changes; otherwise keep the user's
+    /// edits.
+    fn refresh_model(&mut self) {
+        let key = (self.fixture, self.slip, self.closure);
+        if self.built_for != Some(key) {
+            self.model = match self.fixture {
+                Fixture::A => fixture_a(self.slip),
+                Fixture::C => fixture_c(self.closure),
+            };
+            self.built_for = Some(key);
         }
+    }
+
+    /// Apply an edit the way a host app would. A real app would re-run its
+    /// scheduler here; the demo just takes the proposed dates.
+    fn apply(&mut self, event: GanttEvent) {
+        let note = |v: &Vec<usize>| {
+            if v.is_empty() {
+                String::new()
+            } else {
+                format!(" (breaks {} link(s), drawn red while dragging)", v.len())
+            }
+        };
+        self.last_event = match event {
+            GanttEvent::Selected(id) => format!("Selected row {id}"),
+            GanttEvent::Opened(id) => format!("Opened row {id}"),
+            GanttEvent::Moved {
+                id,
+                start,
+                finish,
+                violations,
+            } => {
+                if let Some(r) = self.model.rows.iter_mut().find(|r| r.id == id) {
+                    r.start = start;
+                    r.finish = finish;
+                }
+                format!("Moved row {id} to {start} - {finish}{}", note(&violations))
+            }
+            GanttEvent::Resized {
+                id,
+                finish,
+                violations,
+            } => {
+                if let Some(r) = self.model.rows.iter_mut().find(|r| r.id == id) {
+                    r.finish = finish;
+                }
+                format!("Row {id} now ends {finish}{}", note(&violations))
+            }
+            GanttEvent::Linked { from, to, kind } => {
+                let exists = self
+                    .model
+                    .links
+                    .iter()
+                    .any(|l| l.from == from && l.to == to);
+                if !exists {
+                    self.model.links.push(Link::new(from, to, kind));
+                }
+                format!("Linked {from} -> {to}")
+            }
+        };
     }
 }
 
@@ -203,29 +263,29 @@ impl eframe::App for Demo {
         });
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.label(format!(
-                "Alt+wheel zooms time, Shift+wheel scrolls time, Ctrl+wheel zooms the UI.   {}",
+                "Drag bars, ends or the round handle. Alt+wheel zooms time, Ctrl+wheel zooms the UI.   {}",
                 self.last_event
             ));
         });
-        let model = self.model();
+        self.refresh_model();
         let style = if self.dark {
             GanttStyle::dark()
         } else {
             GanttStyle::light()
         };
-        egui::CentralPanel::default().show(ui, |ui| {
-            let out = Gantt::new(&model)
-                .style(&style)
-                .show_baseline(self.baseline)
-                .critical_only(self.critical_only)
-                .show(ui, &mut self.state);
-            for e in out.events {
-                self.last_event = match e {
-                    GanttEvent::Selected(id) => format!("Selected row {id}"),
-                    GanttEvent::Opened(id) => format!("Opened row {id}"),
-                };
-            }
-        });
+        let events = egui::CentralPanel::default()
+            .show(ui, |ui| {
+                Gantt::new(&self.model)
+                    .style(&style)
+                    .show_baseline(self.baseline)
+                    .critical_only(self.critical_only)
+                    .show(ui, &mut self.state)
+                    .events
+            })
+            .inner;
+        for e in events {
+            self.apply(e);
+        }
         self.frames += 1;
         if self.frames == 6 {
             if let Some(path) = self.screenshot.take() {
@@ -294,6 +354,10 @@ fn main() -> eframe::Result {
                 _ => {}
             }
             let shot = env("EGUI_GANTT_SCREENSHOT");
+            state.selected = env("EGUI_GANTT_SELECT").parse().ok();
+            if let Ok(id) = env("EGUI_GANTT_COLLAPSE").parse() {
+                state.collapsed.insert(id);
+            }
             Ok(Box::new(Demo {
                 fixture: if env("EGUI_GANTT_FIXTURE") == "c" {
                     Fixture::C
@@ -309,6 +373,8 @@ fn main() -> eframe::Result {
                 last_event: String::new(),
                 screenshot: (!shot.is_empty()).then_some(shot),
                 frames: 0,
+                model: GanttModel::default(),
+                built_for: None,
             }))
         }),
     )

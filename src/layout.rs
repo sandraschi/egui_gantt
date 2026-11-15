@@ -5,9 +5,10 @@
 //! origin date, y = 0 is the top of the first row. The widget translates to
 //! screen space.
 
-use crate::model::{GanttModel, LinkKind, Row, RowKind};
+use crate::model::{GanttModel, LinkKind, Row, RowId, RowKind};
 use chrono::{Datelike, Days, NaiveDate};
 use egui::{Pos2, Rect};
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 /// Horizontal gap before an arrow turns.
@@ -390,6 +391,47 @@ fn first_of_next_year(d: NaiveDate) -> Option<NaiveDate> {
     NaiveDate::from_ymd_opt(d.year() + 1, 1, 1)
 }
 
+/// True if row `index` has children (the next row is deeper).
+#[must_use]
+pub fn has_children(rows: &[Row], index: usize) -> bool {
+    match (rows.get(index), rows.get(index + 1)) {
+        (Some(r), Some(next)) => next.depth > r.depth,
+        _ => false,
+    }
+}
+
+/// Indices of the rows to show: children of collapsed rows are hidden, and
+/// with `critical_only` only critical rows and summaries remain.
+#[must_use]
+pub fn display_rows(rows: &[Row], collapsed: &BTreeSet<RowId>, critical_only: bool) -> Vec<usize> {
+    let mut out = Vec::with_capacity(rows.len());
+    let mut hide_deeper_than: Option<u8> = None;
+    for (i, r) in rows.iter().enumerate() {
+        if let Some(depth) = hide_deeper_than {
+            if r.depth > depth {
+                continue;
+            }
+            hide_deeper_than = None;
+        }
+        if collapsed.contains(&r.id) && has_children(rows, i) {
+            hide_deeper_than = Some(r.depth);
+        }
+        if critical_only && !(r.critical || r.kind == RowKind::Summary) {
+            continue;
+        }
+        out.push(i);
+    }
+    out
+}
+
+/// Index of the parent of row `index` (the nearest earlier row that is
+/// shallower).
+#[must_use]
+pub fn parent_of(rows: &[Row], index: usize) -> Option<usize> {
+    let depth = rows.get(index)?.depth;
+    (0..index).rev().find(|&i| rows[i].depth < depth)
+}
+
 /// Date range the chart covers: from the Monday on or before one week
 /// before the earliest date, to three weeks after the latest (exclusive).
 /// An empty model shows four weeks from the Monday of `today`'s week.
@@ -603,6 +645,34 @@ mod tests {
         let (s2, e2) = chart_range(&GanttModel::default(), d(2026, 11, 5));
         assert_eq!(s2, d(2026, 10, 26));
         assert_eq!(e2, d(2026, 11, 27));
+    }
+
+    #[test]
+    fn collapse_hides_descendants_only() {
+        let rows = vec![
+            Row::summary(1, "E1", "Epic", d(2026, 11, 2), d(2026, 11, 9)),
+            Row::task(2, "S", "Story", d(2026, 11, 2), d(2026, 11, 4)).depth(1),
+            Row::task(3, "T", "Sub", d(2026, 11, 2), d(2026, 11, 3)).depth(2),
+            Row::task(4, "S2", "Story 2", d(2026, 11, 5), d(2026, 11, 9))
+                .depth(1)
+                .critical(true),
+            Row::task(5, "X", "Other", d(2026, 11, 2), d(2026, 11, 3)),
+        ];
+        let none = BTreeSet::new();
+        assert_eq!(display_rows(&rows, &none, false), vec![0, 1, 2, 3, 4]);
+        let story = BTreeSet::from([2]);
+        assert_eq!(display_rows(&rows, &story, false), vec![0, 1, 3, 4]);
+        let epic = BTreeSet::from([1]);
+        assert_eq!(display_rows(&rows, &epic, false), vec![0, 4]);
+        // Collapsing a leaf does nothing.
+        let leaf = BTreeSet::from([5]);
+        assert_eq!(display_rows(&rows, &leaf, false), vec![0, 1, 2, 3, 4]);
+        assert_eq!(display_rows(&rows, &none, true), vec![0, 3]);
+        assert!(has_children(&rows, 0) && has_children(&rows, 1));
+        assert!(!has_children(&rows, 2) && !has_children(&rows, 4));
+        assert_eq!(parent_of(&rows, 2), Some(1));
+        assert_eq!(parent_of(&rows, 3), Some(0));
+        assert_eq!(parent_of(&rows, 4), None);
     }
 
     #[test]

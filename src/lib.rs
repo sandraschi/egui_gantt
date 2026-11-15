@@ -8,11 +8,16 @@
 //! - Finish-to-start, start-to-start and finish-to-finish arrows with lag.
 //! - Critical items marked by a thick outline (not by colour alone).
 //! - Baseline ghost bars, today line, sticky task pane and two-row time axis.
+//! - Drag bars to move them, drag the right end to resize, drag the round
+//!   handle onto another row to link, drag the pane edge, collapse the tree.
+//!   Moves snap to working days and report which links they would break.
+//! - Keyboard: arrows to select and collapse, Enter to open, Alt+arrows to
+//!   move, Alt+Shift+arrows to change the duration.
 //! - Only visible rows, days and links are drawn.
 //!
-//! The widget does not schedule. Give it dates (from your scheduler or data)
-//! in a [`GanttModel`], keep a [`GanttState`] across frames, and read
-//! [`GanttEvent`]s back.
+//! The widget does not schedule and never changes the model. Give it dates
+//! (from your scheduler or data) in a [`GanttModel`], keep a [`GanttState`]
+//! across frames, read [`GanttEvent`]s back and apply the ones you accept.
 //!
 //! ```no_run
 //! use chrono::NaiveDate;
@@ -40,6 +45,7 @@
 #![warn(missing_docs)]
 
 pub mod calendar;
+pub mod edit;
 pub mod layout;
 pub mod model;
 pub mod style;

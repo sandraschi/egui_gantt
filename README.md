@@ -17,13 +17,23 @@ Interactive Gantt chart widget for [egui](https://github.com/emilk/egui) 0.37.
   - Sticky task pane: key, title, working days, percent done.
   - Two-row time axis: weeks over days, months over ISO weeks, or years over months.
   - Today line.
-- **Interaction.**
-  - Click selects and double-click opens, both reported as events. Tooltips on bars.
-  - Wheel scrolls rows, Shift+wheel scrolls time, Alt+wheel zooms time around the pointer. Ctrl+wheel is left alone so the host app's UI zoom keeps working.
+- **Editing (reported, never applied by the widget).**
+  - Drag a bar to move it. It snaps to working days and keeps its number of working days.
+  - Drag its right end to change the finish.
+  - Drag the round handle onto another row to draw a finish-to-start link.
+  - While dragging, a ghost shows the proposed dates. It turns red when the change would break a link, and the event lists which ones. Esc cancels.
+  - `Gantt::editable(false)` gives a read-only chart.
+- **Tree.** Click the triangles to collapse and expand. Drag the task pane's edge to resize it.
+- **Mouse.** Click selects, double-click opens, tooltips on bars. Wheel scrolls rows, Shift+wheel scrolls time, Alt+wheel zooms time around the pointer. Ctrl+wheel is left alone so the host app's UI zoom keeps working.
+- **Keyboard** (after clicking the chart):
+  - Up/Down select, Home/End jump.
+  - Left/Right collapse, expand or go to the parent.
+  - Enter opens.
+  - Alt+Left/Right moves by one working day. Alt+Shift+Left/Right changes the duration.
 - **Scales.** Only visible rows, days and arrows are drawn.
 - **Contrast.** The built-in light and dark styles are tested for 7:1 text contrast and 3:1 graphics contrast.
 
-The widget does not schedule. Give it dates from your scheduler, database or hand, and read events back.
+The widget does not schedule and never changes your model. Give it dates from your scheduler, database or by hand, read the events back, and apply the ones you accept, usually by re-running your scheduler and passing the new dates next frame. `egui_gantt::edit` has the snapping and link-check rules if you want them outside the widget.
 
 ## Use
 
@@ -48,8 +58,12 @@ fn show(ui: &mut egui::Ui, state: &mut GanttState) {
         ..GanttModel::default()
     };
     for event in Gantt::new(&model).show(ui, state).events {
-        if let GanttEvent::Opened(id) = event {
-            println!("open row {id}");
+        match event {
+            GanttEvent::Opened(id) => println!("open row {id}"),
+            GanttEvent::Moved { id, start, finish, violations } => {
+                println!("move {id} to {start} - {finish}, breaks {:?}", violations);
+            }
+            _ => {}
         }
     }
 }
@@ -69,7 +83,9 @@ It shows the two test schedules from the taskcraft spec:
 
 ## Status
 
-0.1, not on crates.io yet. Next: dragging bars to move and resize them, dragging to create links, keyboard navigation, a resizable task pane, a collapsible tree, and headless tests with simulated input. The plan is to publish after the first real use in taskcraft.
+0.1, not on crates.io yet. 41 tests: 31 unit tests for the calendar, layout, editing rules and contrast, and 10 headless interaction tests that feed real pointer and key events through egui (move, resize, link, Esc cancel, pane resize, collapse, keyboard, read-only). The plan is to publish after the first real use in taskcraft.
+
+Not yet: auto-scroll while dragging near an edge, dragging several bars at once, touch gestures, locale-specific axis labels (English month names today).
 
 egui changes its API in most minor releases. Each release of this crate targets one egui minor version (currently 0.37).
 

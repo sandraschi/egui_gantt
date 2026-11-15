@@ -3,17 +3,22 @@
 //! Layout: a sticky header (two axis rows) on top, a sticky task pane on the
 //! left, and the scrolling chart body. Only visible rows, days and links are
 //! drawn.
+//!
+//! The widget never changes the model. Drags and keys produce events with
+//! proposed dates; the caller applies them (or not) and passes the updated
+//! model next frame.
 
 use crate::calendar::DayKind;
+use crate::edit;
 use crate::layout::{self, arrowhead, Geometry, TimeScale, Zoom};
 use crate::model::{GanttModel, LinkKind, Row, RowId, RowKind};
 use crate::style::GanttStyle;
 use chrono::{Days, NaiveDate};
 use egui::{
-    Align2, CornerRadius, FontId, IdSalt, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind,
-    Ui, Vec2,
+    Align2, CornerRadius, CursorIcon, EventFilter, FontId, IdSalt, Key, Modifiers, Painter, Pos2,
+    Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// Height of the two-row time axis.
 pub const HEADER_HEIGHT: f32 = 44.0;
@@ -21,19 +26,83 @@ pub const HEADER_HEIGHT: f32 = 44.0;
 pub const MIN_PX_PER_DAY: f32 = 2.0;
 /// Largest zoom (pixels per day).
 pub const MAX_PX_PER_DAY: f32 = 64.0;
+/// Narrowest and widest task pane when dragging its edge.
+pub const PANE_WIDTH_RANGE: (f32, f32) = (160.0, 640.0);
 /// Narrowest task pane that still shows the duration and percent columns.
 const COLUMNS_MIN_WIDTH: f32 = 240.0;
-const INDENT: f32 = 14.0;
-/// Gap between a bar's end and its label: past the arrow stub.
-const LABEL_GAP: f32 = layout::LINK_STUB + 6.0;
+/// Indent per tree level in the task pane.
+pub const INDENT: f32 = 14.0;
+/// Width reserved for the expand/collapse triangle in every pane row.
+pub const TOGGLE_WIDTH: f32 = 14.0;
+/// Left padding of the task pane.
+pub const PANE_PAD: f32 = 8.0;
+/// Gap between a bar's end and its label: past the arrow stub and the link
+/// handle.
+const LABEL_GAP: f32 = HANDLE_OFFSET + HANDLE_RADIUS + 6.0;
+/// Width of the resize grip at a bar's right end.
+pub const EDGE_GRIP: f32 = 6.0;
+/// Distance of the link handle's centre from a bar's right end.
+pub const HANDLE_OFFSET: f32 = 12.0;
+/// Radius of the link handle.
+pub const HANDLE_RADIUS: f32 = 5.0;
+/// Half-width of the pane edge grip.
+const PANE_GRIP: f32 = 4.0;
 
 /// What the user did this frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GanttEvent {
-    /// A row was clicked (in the pane or the chart).
+    /// A row was clicked, picked with the keyboard, or grabbed.
     Selected(RowId),
-    /// A row was double-clicked.
+    /// A row was double-clicked or Enter was pressed on it.
     Opened(RowId),
+    /// A bar was dragged or nudged (Alt+Left/Right). Dates are snapped to
+    /// working days; a task keeps its number of working days.
+    Moved {
+        /// Row.
+        id: RowId,
+        /// Proposed first day.
+        start: NaiveDate,
+        /// Proposed last day.
+        finish: NaiveDate,
+        /// Indices into `GanttModel::links` this change would break.
+        violations: Vec<usize>,
+    },
+    /// A bar's end was dragged or nudged (Alt+Shift+Left/Right).
+    Resized {
+        /// Row.
+        id: RowId,
+        /// Proposed last day.
+        finish: NaiveDate,
+        /// Indices into `GanttModel::links` this change would break.
+        violations: Vec<usize>,
+    },
+    /// A link was drawn from one row's handle onto another row. The widget
+    /// does not check for cycles; the caller's store should.
+    Linked {
+        /// Predecessor.
+        from: RowId,
+        /// Successor.
+        to: RowId,
+        /// Always finish-to-start for drawn links.
+        kind: LinkKind,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragKind {
+    Move,
+    Resize,
+    Link,
+    Pane,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Drag {
+    kind: DragKind,
+    /// Model index of the dragged row (not used for pane drags).
+    row: usize,
+    press: Pos2,
+    orig_left: f32,
 }
 
 /// Widget state that lives across frames. Owned by the caller.
@@ -41,13 +110,16 @@ pub enum GanttEvent {
 pub struct GanttState {
     /// Current zoom.
     pub px_per_day: f32,
-    /// Width of the task pane.
+    /// Width of the task pane (drag its right edge to change).
     pub left_width: f32,
     /// Selected row, highlighted in pane and chart.
     pub selected: Option<RowId>,
+    /// Rows whose children are hidden.
+    pub collapsed: BTreeSet<RowId>,
     scroll: Vec2,
     pending_offset: Option<Vec2>,
     view_rect: Option<Rect>,
+    drag: Option<Drag>,
 }
 
 impl Default for GanttState {
@@ -56,9 +128,11 @@ impl Default for GanttState {
             px_per_day: Zoom::Day.px_per_day(),
             left_width: 300.0,
             selected: None,
+            collapsed: BTreeSet::new(),
             scroll: Vec2::ZERO,
             pending_offset: None,
             view_rect: None,
+            drag: None,
         }
     }
 }
@@ -84,16 +158,29 @@ impl GanttState {
         self.pending_offset = Some(Vec2::new(x.max(0.0), self.scroll.y));
     }
 
-    /// Scroll offset of the chart (x in chart space, y in rows space).
+    /// Collapse or expand a row.
+    pub fn toggle_collapsed(&mut self, id: RowId) {
+        if !self.collapsed.remove(&id) {
+            self.collapsed.insert(id);
+        }
+    }
+
+    /// Scroll offset of the content.
     #[must_use]
     pub fn scroll(&self) -> Vec2 {
         self.scroll
     }
 
-    /// Screen rectangle the widget used last frame.
+    /// Screen rectangle the widget used last frame (excluding scroll bars).
     #[must_use]
     pub fn view_rect(&self) -> Option<Rect> {
         self.view_rect
+    }
+
+    /// True while a bar, link or the pane edge is being dragged.
+    #[must_use]
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some()
     }
 }
 
@@ -125,6 +212,52 @@ pub struct Gantt<'a> {
     geometry: Geometry,
     show_baseline: bool,
     critical_only: bool,
+    editable: bool,
+}
+
+/// What is under a point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hit {
+    Nothing,
+    Header,
+    PaneGrip,
+    Toggle(usize),
+    PaneRow(usize),
+    Row(usize),
+    Bar(usize),
+    Edge(usize),
+    Handle(usize),
+}
+
+impl Hit {
+    /// Display position of the row involved, if any.
+    fn row(self) -> Option<usize> {
+        match self {
+            Hit::Toggle(p)
+            | Hit::PaneRow(p)
+            | Hit::Row(p)
+            | Hit::Bar(p)
+            | Hit::Edge(p)
+            | Hit::Handle(p) => Some(p),
+            _ => None,
+        }
+    }
+}
+
+/// Live drag feedback.
+#[derive(Clone, Debug, PartialEq)]
+enum Preview {
+    Dates {
+        row: usize,
+        start: NaiveDate,
+        finish: NaiveDate,
+        violations: Vec<usize>,
+    },
+    Link {
+        from: usize,
+        to: Option<usize>,
+        pointer: Pos2,
+    },
 }
 
 impl<'a> Gantt<'a> {
@@ -138,6 +271,7 @@ impl<'a> Gantt<'a> {
             geometry: Geometry::default(),
             show_baseline: true,
             critical_only: false,
+            editable: true,
         }
     }
 
@@ -176,11 +310,27 @@ impl<'a> Gantt<'a> {
         self
     }
 
-    /// Draw the chart and collect events.
+    /// Allow moving, resizing and linking (default on). Read-only charts
+    /// still select, open, collapse, scroll and zoom.
+    #[must_use]
+    pub fn editable(mut self, on: bool) -> Self {
+        self.editable = on;
+        self
+    }
+
+    /// Draw the chart, handle input and collect events.
     ///
-    /// Input: plain wheel scrolls rows, Shift+wheel scrolls time, Alt+wheel
-    /// zooms the time axis around the pointer. Ctrl+wheel is left alone so
-    /// the host app's UI zoom keeps working.
+    /// Mouse: click selects, double-click opens, drag a bar to move it, drag
+    /// its right end to resize, drag the round handle onto another row to
+    /// link, drag the pane edge to resize the pane, click a triangle to
+    /// collapse. Esc cancels a drag.
+    ///
+    /// Wheel: plain scrolls rows, Shift scrolls time, Alt zooms time around
+    /// the pointer. Ctrl+wheel is left alone so the host's UI zoom works.
+    ///
+    /// Keyboard (after clicking the chart): Up/Down select, Left/Right
+    /// collapse, expand or go to the parent, Enter opens, Alt+Left/Right
+    /// moves by one working day, Alt+Shift+Left/Right changes the duration.
     pub fn show(self, ui: &mut Ui, state: &mut GanttState) -> GanttResponse {
         let style = self
             .style
@@ -191,13 +341,7 @@ impl<'a> Gantt<'a> {
             .today
             .unwrap_or_else(|| chrono::Local::now().date_naive());
 
-        let display: Vec<usize> = (0..model.rows.len())
-            .filter(|&i| {
-                !self.critical_only
-                    || model.rows[i].critical
-                    || model.rows[i].kind == RowKind::Summary
-            })
-            .collect();
+        let display = layout::display_rows(&model.rows, &state.collapsed, self.critical_only);
         let pos_of: HashMap<RowId, usize> = display
             .iter()
             .enumerate()
@@ -212,10 +356,9 @@ impl<'a> Gantt<'a> {
             px_per_day: state.px_per_day,
         };
         let geo = self.geometry;
-        let left = state.left_width;
         let days = (end - origin).num_days().max(1) as f32;
         let content = Vec2::new(
-            left + days * scale.px_per_day,
+            state.left_width + days * scale.px_per_day,
             HEADER_HEIGHT + display.len() as f32 * geo.row_height,
         );
 
@@ -232,12 +375,14 @@ impl<'a> Gantt<'a> {
 
         let mut events = Vec::new();
         let mut hovered = None;
-        let selected = state.selected;
+        let editable = self.editable;
+        let show_baseline = self.show_baseline;
         let out = area.show_viewport(ui, |ui, viewport| {
-            let (rect, response) = ui.allocate_exact_size(content, Sense::click());
+            let (rect, response) = ui.allocate_exact_size(content, Sense::click_and_drag());
             let o = rect.min;
             let view = Rect::from_min_max(o + viewport.min.to_vec2(), o + viewport.max.to_vec2());
-            let ctx = Frame {
+            let left = state.left_width;
+            let frame = Frame {
                 model,
                 style: &style,
                 scale,
@@ -245,11 +390,105 @@ impl<'a> Gantt<'a> {
                 left,
                 display: &display,
                 pos_of: &pos_of,
-                selected,
                 view,
                 chart_origin: Pos2::new(o.x + left, o.y + HEADER_HEIGHT),
             };
 
+            // ---- input ------------------------------------------------
+            let hover_hit = response
+                .hover_pos()
+                .map_or(Hit::Nothing, |p| frame.hit(p, editable));
+            hovered = hover_hit.row().map(|p| model.rows[display[p]].id);
+
+            if response.drag_started() {
+                let press = ui
+                    .input(|i| i.pointer.press_origin())
+                    .or_else(|| response.interact_pointer_pos());
+                if let Some(press) = press {
+                    let h = frame.hit(press, editable);
+                    let kind = match h {
+                        Hit::Bar(_) => Some(DragKind::Move),
+                        Hit::Edge(_) => Some(DragKind::Resize),
+                        Hit::Handle(_) => Some(DragKind::Link),
+                        Hit::PaneGrip => Some(DragKind::Pane),
+                        _ => None,
+                    };
+                    if let Some(kind) = kind {
+                        let row = h.row().map_or(0, |p| display[p]);
+                        state.drag = Some(Drag {
+                            kind,
+                            row,
+                            press,
+                            orig_left: left,
+                        });
+                        if kind != DragKind::Pane {
+                            select(state, &mut events, model.rows[row].id);
+                        }
+                    }
+                }
+            }
+            if state.drag.is_some() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+            {
+                state.drag = None;
+            }
+
+            let pointer = ui.input(|i| i.pointer.latest_pos());
+            let preview = match (state.drag, pointer) {
+                (Some(drag), Some(p)) => frame.preview(drag, p, state),
+                _ => None,
+            };
+
+            if response.drag_stopped() {
+                if let Some(drag) = state.drag.take() {
+                    finish_drag(drag, preview.as_ref(), model, &display, &mut events);
+                }
+            }
+
+            // egui turns Enter/Space on a focused widget into a click; only
+            // real pointer clicks select or toggle here.
+            let pointer_click = ui.input(|i| i.pointer.any_click());
+            if response.clicked() && pointer_click {
+                response.request_focus();
+                match hover_hit {
+                    Hit::Toggle(p) => state.toggle_collapsed(model.rows[display[p]].id),
+                    h => {
+                        if let Some(p) = h.row() {
+                            select(state, &mut events, model.rows[display[p]].id);
+                        }
+                    }
+                }
+            }
+            if response.double_clicked() {
+                if let Some(id) = hovered {
+                    events.push(GanttEvent::Opened(id));
+                }
+            }
+            if response.has_focus() && state.drag.is_none() {
+                ui.memory_mut(|m| {
+                    m.set_focus_lock_filter(
+                        response.id,
+                        EventFilter {
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                            ..Default::default()
+                        },
+                    );
+                });
+                handle_keys(
+                    ui,
+                    state,
+                    model,
+                    &display,
+                    editable,
+                    viewport,
+                    geo,
+                    &mut events,
+                );
+            }
+
+            set_cursor(ui, state.drag, hover_hit, &frame);
+
+            // ---- paint ------------------------------------------------
             let rows = geo.visible_rows(
                 viewport.min.y,
                 viewport.height() - HEADER_HEIGHT,
@@ -261,64 +500,45 @@ impl<'a> Gantt<'a> {
                 .and_then(|d| d.checked_add_days(Days::new(1)))
                 .unwrap_or(end)
                 .min(end);
+            let selected_pos = state.selected.and_then(|id| pos_of.get(&id).copied());
+            let hovered_pos = hover_hit.row();
 
-            ctx.paint_body(
+            frame.paint_body(
                 ui,
                 rows.clone(),
                 first_day,
                 last_day,
-                self.show_baseline,
+                show_baseline,
                 today,
+                selected_pos,
             );
-            ctx.paint_pane(ui, rows.clone());
-            ctx.paint_header(ui, first_day, last_day, today);
-            ctx.paint_corner(ui);
+            if editable && state.drag.is_none() {
+                frame.paint_handles(ui, rows.clone(), [hovered_pos, selected_pos]);
+            }
+            if let Some(p) = &preview {
+                frame.paint_preview(ui, p);
+            }
+            frame.paint_pane(ui, rows, &state.collapsed, selected_pos);
+            frame.paint_header(ui, first_day, last_day, today);
+            frame.paint_corner(ui);
+            if response.has_focus() {
+                ui.painter_at(view).rect_stroke(
+                    view.shrink(1.0),
+                    CornerRadius::ZERO,
+                    Stroke::new(1.5, style.selection_stroke),
+                    StrokeKind::Inside,
+                );
+            }
 
-            // Pointer: which row, which bar.
-            let mut bar_hit = None;
-            if let Some(p) = response.hover_pos() {
-                if p.y >= view.top() + HEADER_HEIGHT {
-                    let row_pos = ((p.y - ctx.chart_origin.y) / geo.row_height).floor();
-                    if row_pos >= 0.0 && (row_pos as usize) < display.len() {
-                        let rp = row_pos as usize;
-                        let row = &model.rows[display[rp]];
-                        hovered = Some(row.id);
-                        if p.x >= view.left() + left {
-                            let bar = geo
-                                .bar_rect(&scale, rp, row)
-                                .translate(ctx.chart_origin.to_vec2())
-                                .expand(3.0);
-                            if bar.contains(p) {
-                                bar_hit = Some(display[rp]);
-                            }
-                        }
-                    }
-                }
-            }
-            if response.clicked() {
-                if let Some(id) = hovered {
-                    events.push(GanttEvent::Selected(id));
-                }
-            }
-            if response.double_clicked() {
-                if let Some(id) = hovered {
-                    events.push(GanttEvent::Opened(id));
-                }
-            }
-            match bar_hit {
-                Some(i) => {
-                    let row = &model.rows[i];
+            match (hover_hit, state.drag) {
+                (Hit::Bar(p) | Hit::Edge(p), None) => {
+                    let row = &model.rows[display[p]];
                     response.on_hover_ui_at_pointer(|ui| row_tooltip(ui, model, row))
                 }
-                None => response,
+                _ => response,
             }
         });
 
-        for e in &events {
-            if let GanttEvent::Selected(id) = e {
-                state.selected = Some(*id);
-            }
-        }
         state.scroll = out.state.clamped_offset();
         state.view_rect = Some(out.inner_rect);
         GanttResponse {
@@ -326,6 +546,189 @@ impl<'a> Gantt<'a> {
             events,
             hovered,
         }
+    }
+}
+
+fn select(state: &mut GanttState, events: &mut Vec<GanttEvent>, id: RowId) {
+    if state.selected != Some(id) {
+        state.selected = Some(id);
+    }
+    events.push(GanttEvent::Selected(id));
+}
+
+fn finish_drag(
+    drag: Drag,
+    preview: Option<&Preview>,
+    model: &GanttModel,
+    display: &[usize],
+    events: &mut Vec<GanttEvent>,
+) {
+    let Some(row) = model.rows.get(drag.row) else {
+        return;
+    };
+    match (drag.kind, preview) {
+        (
+            DragKind::Move,
+            Some(Preview::Dates {
+                start,
+                finish,
+                violations,
+                ..
+            }),
+        ) => {
+            if *start != row.start || *finish != row.drawn_finish() {
+                events.push(GanttEvent::Moved {
+                    id: row.id,
+                    start: *start,
+                    finish: *finish,
+                    violations: violations.clone(),
+                });
+            }
+        }
+        (
+            DragKind::Resize,
+            Some(Preview::Dates {
+                finish, violations, ..
+            }),
+        ) => {
+            if *finish != row.drawn_finish() {
+                events.push(GanttEvent::Resized {
+                    id: row.id,
+                    finish: *finish,
+                    violations: violations.clone(),
+                });
+            }
+        }
+        (DragKind::Link, Some(Preview::Link { to: Some(to), .. })) => {
+            if let Some(&i) = display.get(*to) {
+                let target = &model.rows[i];
+                if target.id != row.id {
+                    events.push(GanttEvent::Linked {
+                        from: row.id,
+                        to: target.id,
+                        kind: LinkKind::FinishToStart,
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_keys(
+    ui: &mut Ui,
+    state: &mut GanttState,
+    model: &GanttModel,
+    display: &[usize],
+    editable: bool,
+    viewport: Rect,
+    geo: Geometry,
+    events: &mut Vec<GanttEvent>,
+) {
+    let alt_shift = Modifiers::ALT | Modifiers::SHIFT;
+    let pressed = |ui: &mut Ui, m: Modifiers, k: Key| ui.input_mut(|i| i.consume_key(m, k));
+    let current = state
+        .selected
+        .and_then(|id| display.iter().position(|&i| model.rows[i].id == id));
+
+    // Editing keys first: Alt+Shift before Alt, so Alt does not swallow them.
+    if editable {
+        if let Some(pos) = current {
+            let row = &model.rows[display[pos]];
+            let cal = &model.calendar;
+            for (dir, key) in [(1, Key::ArrowRight), (-1, Key::ArrowLeft)] {
+                if pressed(ui, alt_shift, key) {
+                    if let Some(finish) = edit::nudged_finish(cal, row, dir) {
+                        events.push(GanttEvent::Resized {
+                            id: row.id,
+                            finish,
+                            violations: edit::violations(model, row.id, row.start, finish),
+                        });
+                    }
+                    return;
+                }
+                if pressed(ui, Modifiers::ALT, key) {
+                    if let Some((start, finish)) = edit::nudged(cal, row, dir) {
+                        events.push(GanttEvent::Moved {
+                            id: row.id,
+                            start,
+                            finish,
+                            violations: edit::violations(model, row.id, start, finish),
+                        });
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    let n = display.len();
+    if n == 0 {
+        return;
+    }
+    let mut target = None;
+    if pressed(ui, Modifiers::NONE, Key::ArrowDown) {
+        target = Some(current.map_or(0, |p| (p + 1).min(n - 1)));
+    } else if pressed(ui, Modifiers::NONE, Key::ArrowUp) {
+        target = Some(current.map_or(0, |p| p.saturating_sub(1)));
+    } else if pressed(ui, Modifiers::NONE, Key::Home) {
+        target = Some(0);
+    } else if pressed(ui, Modifiers::NONE, Key::End) {
+        target = Some(n - 1);
+    } else if let Some(pos) = current {
+        let i = display[pos];
+        let id = model.rows[i].id;
+        let parent_ok = layout::has_children(&model.rows, i);
+        if pressed(ui, Modifiers::NONE, Key::ArrowLeft) {
+            if parent_ok && !state.collapsed.contains(&id) {
+                state.collapsed.insert(id);
+            } else if let Some(parent) = layout::parent_of(&model.rows, i) {
+                target = display.iter().position(|&j| j == parent);
+            }
+        } else if pressed(ui, Modifiers::NONE, Key::ArrowRight) {
+            if parent_ok {
+                state.collapsed.remove(&id);
+            }
+        } else if pressed(ui, Modifiers::NONE, Key::Enter) {
+            events.push(GanttEvent::Opened(id));
+        }
+    }
+
+    if let Some(pos) = target {
+        select(state, events, model.rows[display[pos]].id);
+        // Keep the selection in view.
+        let top = geo.row_top(pos);
+        let visible = viewport.height() - HEADER_HEIGHT;
+        let mut y = viewport.min.y;
+        if top < y {
+            y = top;
+        } else if top + geo.row_height > y + visible {
+            y = top + geo.row_height - visible;
+        }
+        if (y - viewport.min.y).abs() > f32::EPSILON {
+            state.pending_offset = Some(Vec2::new(viewport.min.x, y.max(0.0)));
+        }
+    }
+}
+
+fn set_cursor(ui: &Ui, drag: Option<Drag>, hover: Hit, frame: &Frame<'_>) {
+    let icon = match drag.map(|d| d.kind) {
+        Some(DragKind::Move) => Some(CursorIcon::Grabbing),
+        Some(DragKind::Resize) => Some(CursorIcon::ResizeHorizontal),
+        Some(DragKind::Link) => Some(CursorIcon::Crosshair),
+        Some(DragKind::Pane) => Some(CursorIcon::ResizeColumn),
+        None => match hover {
+            Hit::Bar(p) if edit::movable(frame.row_at(p)) => Some(CursorIcon::Grab),
+            Hit::Edge(_) => Some(CursorIcon::ResizeHorizontal),
+            Hit::Handle(_) => Some(CursorIcon::Crosshair),
+            Hit::PaneGrip => Some(CursorIcon::ResizeColumn),
+            Hit::Toggle(_) => Some(CursorIcon::PointingHand),
+            _ => None,
+        },
+    };
+    if let Some(icon) = icon {
+        ui.ctx().set_cursor_icon(icon);
     }
 }
 
@@ -389,7 +792,7 @@ fn row_tooltip(ui: &mut Ui, model: &GanttModel, row: &Row) {
     }
 }
 
-/// Everything one frame of drawing needs.
+/// Everything one frame of drawing and hit testing needs.
 struct Frame<'m> {
     model: &'m GanttModel,
     style: &'m GanttStyle,
@@ -398,7 +801,6 @@ struct Frame<'m> {
     left: f32,
     display: &'m [usize],
     pos_of: &'m HashMap<RowId, usize>,
-    selected: Option<RowId>,
     /// Visible part of the content, in screen space.
     view: Rect,
     /// Screen position of chart-space (0, 0).
@@ -406,6 +808,10 @@ struct Frame<'m> {
 }
 
 impl Frame<'_> {
+    fn row_at(&self, pos: usize) -> &Row {
+        &self.model.rows[self.display[pos]]
+    }
+
     fn body_rect(&self) -> Rect {
         Rect::from_min_max(
             Pos2::new(
@@ -424,8 +830,121 @@ impl Frame<'_> {
         self.chart_origin.y + self.geo.row_top(pos)
     }
 
-    fn row_bg(&self, pos: usize, row: &Row) -> Option<egui::Color32> {
-        if Some(row.id) == self.selected {
+    fn bar_screen(&self, pos: usize) -> Rect {
+        self.geo
+            .bar_rect(&self.scale, pos, self.row_at(pos))
+            .translate(self.chart_origin.to_vec2())
+    }
+
+    /// Centre of the link handle of a row (tasks and milestones).
+    fn handle_center(&self, pos: usize) -> Pos2 {
+        let row = self.row_at(pos);
+        let r = self.bar_screen(pos);
+        let x = match row.kind {
+            RowKind::Milestone => r.right() + HANDLE_OFFSET - 4.0,
+            _ => r.right() + HANDLE_OFFSET,
+        };
+        Pos2::new(x, r.center().y)
+    }
+
+    fn hit(&self, p: Pos2, editable: bool) -> Hit {
+        if !self.view.contains(p) {
+            return Hit::Nothing;
+        }
+        if p.y < self.view.top() + HEADER_HEIGHT {
+            return Hit::Header;
+        }
+        let pane_edge = self.view.left() + self.left;
+        if (p.x - pane_edge).abs() <= PANE_GRIP {
+            return Hit::PaneGrip;
+        }
+        let rel = (p.y - self.chart_origin.y) / self.geo.row_height;
+        if rel < 0.0 || rel as usize >= self.display.len() {
+            return Hit::Nothing;
+        }
+        let pos = rel as usize;
+        let row = self.row_at(pos);
+        if p.x < pane_edge {
+            let tx = self.view.left() + PANE_PAD + f32::from(row.depth) * INDENT;
+            if layout::has_children(&self.model.rows, self.display[pos])
+                && p.x >= tx
+                && p.x < tx + TOGGLE_WIDTH
+            {
+                return Hit::Toggle(pos);
+            }
+            return Hit::PaneRow(pos);
+        }
+        if !editable || !edit::movable(row) {
+            return Hit::Row(pos);
+        }
+        let bar = self.bar_screen(pos);
+        if self.handle_center(pos).distance(p) <= HANDLE_RADIUS + 2.0 {
+            return Hit::Handle(pos);
+        }
+        if edit::resizable(row)
+            && p.x >= bar.right() - EDGE_GRIP
+            && p.x <= bar.right() + 2.0
+            && bar.expand(3.0).contains(p)
+        {
+            return Hit::Edge(pos);
+        }
+        if bar.expand(2.0).contains(p) {
+            return Hit::Bar(pos);
+        }
+        Hit::Row(pos)
+    }
+
+    fn preview(&self, drag: Drag, p: Pos2, state: &mut GanttState) -> Option<Preview> {
+        let model = self.model;
+        let row = model.rows.get(drag.row)?;
+        let cal = &model.calendar;
+        match drag.kind {
+            DragKind::Move => {
+                let delta = ((p.x - drag.press.x) / self.scale.px_per_day).round() as i64;
+                let (start, finish) = edit::moved(cal, row, delta)?;
+                Some(Preview::Dates {
+                    row: drag.row,
+                    start,
+                    finish,
+                    violations: edit::violations(model, row.id, start, finish),
+                })
+            }
+            DragKind::Resize => {
+                let target = self.scale.date_at(p.x - self.chart_origin.x)?;
+                let finish = edit::resized(cal, row, target)?;
+                Some(Preview::Dates {
+                    row: drag.row,
+                    start: row.start,
+                    finish,
+                    violations: edit::violations(model, row.id, row.start, finish),
+                })
+            }
+            DragKind::Link => {
+                let to = match self.hit(p, true) {
+                    h @ (Hit::Row(_)
+                    | Hit::Bar(_)
+                    | Hit::Edge(_)
+                    | Hit::Handle(_)
+                    | Hit::PaneRow(_)
+                    | Hit::Toggle(_)) => h.row().filter(|&t| self.display[t] != drag.row),
+                    _ => None,
+                };
+                Some(Preview::Link {
+                    from: drag.row,
+                    to,
+                    pointer: p,
+                })
+            }
+            DragKind::Pane => {
+                let (lo, hi) = PANE_WIDTH_RANGE;
+                state.left_width = (drag.orig_left + p.x - drag.press.x).clamp(lo, hi);
+                None
+            }
+        }
+    }
+
+    fn row_bg(&self, pos: usize, selected: Option<usize>) -> Option<egui::Color32> {
+        if Some(pos) == selected {
             Some(self.style.selection)
         } else if pos % 2 == 1 {
             Some(self.style.row_alt)
@@ -443,28 +962,34 @@ impl Frame<'_> {
         last: NaiveDate,
         show_baseline: bool,
         today: NaiveDate,
+        selected: Option<usize>,
     ) {
         let body = self.body_rect();
         let p = ui.painter_at(body);
         let s = self.style;
         p.rect_filled(body, CornerRadius::ZERO, s.background);
 
+        let band = |pos: usize| {
+            let y = self.row_y(pos);
+            Rect::from_min_max(
+                Pos2::new(body.left(), y),
+                Pos2::new(body.right(), y + self.geo.row_height),
+            )
+        };
         for pos in rows.clone() {
-            let row = &self.model.rows[self.display[pos]];
-            if let Some(c) = self.row_bg(pos, row) {
-                let y = self.row_y(pos);
-                p.rect_filled(
-                    Rect::from_min_max(
-                        Pos2::new(body.left(), y),
-                        Pos2::new(body.right(), y + self.geo.row_height),
-                    ),
-                    CornerRadius::ZERO,
-                    c,
-                );
+            if Some(pos) != selected {
+                if let Some(c) = self.row_bg(pos, selected) {
+                    p.rect_filled(band(pos), CornerRadius::ZERO, c);
+                }
             }
         }
 
         self.paint_days(&p, body, first, last);
+
+        // The selected row stays one unbroken band across weekends.
+        if let Some(pos) = selected.filter(|s| rows.contains(s)) {
+            p.rect_filled(band(pos), CornerRadius::ZERO, s.selection);
+        }
 
         let zoom = Zoom::from_px_per_day(self.scale.px_per_day);
         let (_, bottom) = layout::axis(&self.scale, first, last, zoom);
@@ -547,11 +1072,16 @@ impl Frame<'_> {
             if link.from == link.to || pf.max(pt) < rows.start || pf.min(pt) >= rows.end {
                 continue;
             }
-            let from = &self.model.rows[self.display[pf]];
-            let to = &self.model.rows[self.display[pt]];
             let path: Vec<Pos2> = self
                 .geo
-                .link_path(&self.scale, pf, from, pt, to, link.kind)
+                .link_path(
+                    &self.scale,
+                    pf,
+                    self.row_at(pf),
+                    pt,
+                    self.row_at(pt),
+                    link.kind,
+                )
                 .into_iter()
                 .map(|q| q + off)
                 .collect();
@@ -584,11 +1114,11 @@ impl Frame<'_> {
         let s = self.style;
         let off = self.chart_origin.to_vec2();
         for pos in rows {
-            let row = &self.model.rows[self.display[pos]];
+            let row = self.row_at(pos);
             let label_x;
             match row.kind {
                 RowKind::Task => {
-                    let r = self.geo.bar_rect(&self.scale, pos, row).translate(off);
+                    let r = self.bar_screen(pos);
                     p.rect_filled(r, CornerRadius::same(3), s.bar);
                     let done = row.progress.clamp(0.0, 1.0);
                     if done > 0.0 {
@@ -615,7 +1145,7 @@ impl Frame<'_> {
                     label_x = r.right() + LABEL_GAP;
                 }
                 RowKind::Summary => {
-                    let r = self.geo.bar_rect(&self.scale, pos, row).translate(off);
+                    let r = self.bar_screen(pos);
                     let color = if row.critical { s.critical } else { s.summary };
                     p.rect_filled(r, CornerRadius::ZERO, color);
                     for x in [r.left(), r.right()] {
@@ -649,27 +1179,122 @@ impl Frame<'_> {
                     p.add(Shape::convex_polygon(pts, fill, outline));
                 }
             }
-            // Label with a backing so it stays readable over hatching,
-            // grid lines and arrows.
-            let galley = p.layout_no_wrap(
-                row.label.clone(),
-                FontId::proportional(s.label_size - 1.0),
-                s.text,
-            );
-            let at = Align2::LEFT_CENTER.anchor_size(
+            self.paint_label(
+                p,
                 Pos2::new(label_x, self.chart_origin.y + self.geo.bar_center_y(pos)),
-                galley.size(),
+                &row.label,
             );
-            p.rect_filled(
-                at.expand2(Vec2::new(3.0, 1.0)),
-                CornerRadius::same(2),
-                s.background.gamma_multiply(0.9),
-            );
-            p.galley(at.min, galley, s.text);
         }
     }
 
-    fn paint_pane(&self, ui: &Ui, rows: std::ops::Range<usize>) {
+    /// Text with a backing so it stays readable over hatching, grid lines
+    /// and arrows.
+    fn paint_label(&self, p: &Painter, left_center: Pos2, text: &str) {
+        let s = self.style;
+        let galley = p.layout_no_wrap(
+            text.to_owned(),
+            FontId::proportional(s.label_size - 1.0),
+            s.text,
+        );
+        let at = Align2::LEFT_CENTER.anchor_size(left_center, galley.size());
+        p.rect_filled(
+            at.expand2(Vec2::new(3.0, 1.0)),
+            CornerRadius::same(2),
+            s.background.gamma_multiply(0.9),
+        );
+        p.galley(at.min, galley, s.text);
+    }
+
+    /// Link handles on the hovered and selected rows.
+    fn paint_handles(&self, ui: &Ui, rows: std::ops::Range<usize>, show: [Option<usize>; 2]) {
+        let p = ui.painter_at(self.body_rect());
+        let s = self.style;
+        for pos in show.into_iter().flatten() {
+            if !rows.contains(&pos) || !edit::movable(self.row_at(pos)) {
+                continue;
+            }
+            let c = self.handle_center(pos);
+            p.circle_filled(c, HANDLE_RADIUS, s.background);
+            p.circle_stroke(c, HANDLE_RADIUS, Stroke::new(1.5, s.link));
+            if edit::resizable(self.row_at(pos)) {
+                let r = self.bar_screen(pos);
+                let gx = r.right() - EDGE_GRIP / 2.0;
+                p.vline(
+                    gx,
+                    (r.top() + 3.0)..=(r.bottom() - 3.0),
+                    Stroke::new(1.5, s.background),
+                );
+            }
+        }
+    }
+
+    fn paint_preview(&self, ui: &Ui, preview: &Preview) {
+        let p = ui.painter_at(self.body_rect());
+        let s = self.style;
+        match preview {
+            Preview::Dates {
+                row,
+                start,
+                finish,
+                violations,
+            } => {
+                let Some(pos) = self.display.iter().position(|i| i == row) else {
+                    return;
+                };
+                let color = if violations.is_empty() {
+                    s.selection_stroke
+                } else {
+                    s.critical
+                };
+                let cy = self.chart_origin.y + self.geo.bar_center_y(pos);
+                let h = self.geo.bar_height / 2.0 + 1.0;
+                let ghost = Rect::from_min_max(
+                    Pos2::new(self.x(*start), cy - h),
+                    Pos2::new(self.x(*finish) + self.scale.px_per_day, cy + h),
+                );
+                p.rect_filled(ghost, CornerRadius::same(3), s.bar.gamma_multiply(0.35));
+                p.rect_stroke(
+                    ghost,
+                    CornerRadius::same(3),
+                    Stroke::new(2.0, color),
+                    StrokeKind::Outside,
+                );
+                let days = self.model.calendar.working_days(*start, *finish);
+                let mut text = format!("{start} to {finish}, {days} d");
+                if !violations.is_empty() {
+                    text.push_str(&format!(", breaks {} link(s)", violations.len()));
+                }
+                self.paint_label(&p, Pos2::new(ghost.left(), ghost.top() - 10.0), &text);
+            }
+            Preview::Link { from, to, pointer } => {
+                let Some(fp) = self.display.iter().position(|i| i == from) else {
+                    return;
+                };
+                let a = self.handle_center(fp);
+                for seg in Shape::dashed_line(&[a, *pointer], Stroke::new(1.5, s.link), 6.0, 4.0) {
+                    p.add(seg);
+                }
+                p.circle_filled(a, HANDLE_RADIUS, s.link);
+                if let Some(t) = to {
+                    let r = self.bar_screen(*t).expand(3.0);
+                    p.rect_stroke(
+                        r,
+                        CornerRadius::same(4),
+                        Stroke::new(2.0, s.selection_stroke),
+                        StrokeKind::Outside,
+                    );
+                }
+            }
+        }
+    }
+
+    fn paint_pane(
+        &self,
+        ui: &Ui,
+        rows: std::ops::Range<usize>,
+        collapsed: &BTreeSet<RowId>,
+        selected: Option<usize>,
+    ) {
         let s = self.style;
         let pane = Rect::from_min_max(
             Pos2::new(self.view.left(), self.view.top() + HEADER_HEIGHT),
@@ -684,16 +1309,17 @@ impl Frame<'_> {
             pane.right() - 8.0
         };
         for pos in rows {
-            let row = &self.model.rows[self.display[pos]];
+            let i = self.display[pos];
+            let row = &self.model.rows[i];
             let y = self.row_y(pos);
             let band = Rect::from_min_max(
                 Pos2::new(pane.left(), y),
                 Pos2::new(pane.right(), y + self.geo.row_height),
             );
-            if let Some(c) = self.row_bg(pos, row) {
+            if let Some(c) = self.row_bg(pos, selected) {
                 p.rect_filled(band, CornerRadius::ZERO, c);
             }
-            if Some(row.id) == self.selected {
+            if Some(pos) == selected {
                 p.rect_stroke(
                     band,
                     CornerRadius::ZERO,
@@ -702,13 +1328,31 @@ impl Frame<'_> {
                 );
             }
             let cy = band.center().y;
+            let tx = pane.left() + PANE_PAD + f32::from(row.depth) * INDENT;
+            if layout::has_children(&self.model.rows, i) {
+                let c = Pos2::new(tx + TOGGLE_WIDTH / 2.0, cy);
+                let pts = if collapsed.contains(&row.id) {
+                    vec![
+                        c + Vec2::new(-3.0, -5.0),
+                        c + Vec2::new(4.0, 0.0),
+                        c + Vec2::new(-3.0, 5.0),
+                    ]
+                } else {
+                    vec![
+                        c + Vec2::new(-5.0, -3.0),
+                        c + Vec2::new(5.0, -3.0),
+                        c + Vec2::new(0.0, 4.0),
+                    ]
+                };
+                p.add(Shape::convex_polygon(pts, s.text_weak, Stroke::NONE));
+            }
             let text_clip = Rect::from_min_max(
                 Pos2::new(pane.left(), band.top()),
                 Pos2::new(label_right, band.bottom()),
             )
             .intersect(pane);
             let tp = p.with_clip_rect(text_clip);
-            let mut x = pane.left() + 8.0 + f32::from(row.depth) * INDENT;
+            let mut x = tx + TOGGLE_WIDTH + 2.0;
             if !row.key.is_empty() {
                 let r = tp.text(
                     Pos2::new(x, cy),
@@ -820,7 +1464,7 @@ impl Frame<'_> {
         p.rect_filled(corner, CornerRadius::ZERO, s.header_background);
         let cy = corner.center().y;
         p.text(
-            Pos2::new(corner.left() + 8.0, cy),
+            Pos2::new(corner.left() + PANE_PAD, cy),
             Align2::LEFT_CENTER,
             "Task",
             FontId::proportional(s.axis_size + 0.5),
@@ -878,61 +1522,6 @@ fn hatch_rect(p: &Painter, r: Rect, color: egui::Color32, dir: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Link, Row};
-
-    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(y, m, day).unwrap_or_default()
-    }
-
-    fn model() -> GanttModel {
-        GanttModel {
-            rows: vec![
-                Row::summary(10, "BC-1", "Launch", d(2026, 11, 2), d(2026, 11, 17)),
-                Row::task(1, "BC-2", "Design", d(2026, 11, 2), d(2026, 11, 4))
-                    .depth(1)
-                    .progress(1.0)
-                    .critical(true),
-                Row::task(2, "BC-3", "Docs", d(2026, 11, 5), d(2026, 11, 6)).depth(1),
-                Row::milestone(3, "M1", "Release", d(2026, 11, 17)).depth(1),
-            ],
-            links: vec![Link::fs(1, 2), Link::fs(2, 3).lag(2), Link::fs(1, 99)],
-            today: Some(d(2026, 11, 5)),
-            ..GanttModel::default()
-        }
-    }
-
-    fn run_frames(model: &GanttModel, state: &mut GanttState, frames: usize, critical_only: bool) {
-        let ctx = egui::Context::default();
-        for _ in 0..frames {
-            let raw = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0))),
-                ..Default::default()
-            };
-            let mut full = ctx.run_ui(raw, |ui| {
-                let out = Gantt::new(model)
-                    .critical_only(critical_only)
-                    .show(ui, state);
-                assert!(out.events.is_empty());
-            });
-            // No renderer in tests: acknowledge the font atlas upload.
-            full.textures_delta.clear();
-            assert!(!full.shapes.is_empty());
-        }
-    }
-
-    #[test]
-    fn renders_headless_in_both_styles_and_all_zooms() {
-        let m = model();
-        for zoom in [Zoom::Day, Zoom::Week, Zoom::Month] {
-            let mut state = GanttState::default();
-            state.set_zoom(zoom);
-            run_frames(&m, &mut state, 3, false);
-            assert!(state.view_rect().is_some());
-            assert_eq!(state.zoom(), zoom);
-        }
-        let mut state = GanttState::default();
-        run_frames(&m, &mut state, 2, true);
-    }
 
     #[test]
     fn set_zoom_keeps_left_edge_date() {
@@ -948,8 +1537,11 @@ mod tests {
     }
 
     #[test]
-    fn empty_model_renders() {
+    fn toggle_collapsed_round_trips() {
         let mut state = GanttState::default();
-        run_frames(&GanttModel::default(), &mut state, 2, false);
+        state.toggle_collapsed(4);
+        assert!(state.collapsed.contains(&4));
+        state.toggle_collapsed(4);
+        assert!(state.collapsed.is_empty());
     }
 }

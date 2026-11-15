@@ -150,6 +150,40 @@ impl Calendar {
         None
     }
 
+    /// Last working day on or before `date`. `None` if none is found within
+    /// ten years or the date range underflows.
+    #[must_use]
+    pub fn prev_working_day(&self, date: NaiveDate) -> Option<NaiveDate> {
+        let mut d = date;
+        for _ in 0..MAX_SCAN_DAYS {
+            if self.is_working(d) {
+                return Some(d);
+            }
+            d = d.pred_opt()?;
+        }
+        None
+    }
+
+    /// Move `n` working days from `date` (forward if positive, back if
+    /// negative). `date` itself is not counted; `n = 0` returns `date`.
+    #[must_use]
+    pub fn shift_working_days(&self, date: NaiveDate, n: i32) -> Option<NaiveDate> {
+        let mut d = date;
+        let mut left = n.unsigned_abs();
+        let mut scanned = 0u32;
+        while left > 0 {
+            d = if n > 0 { d.succ_opt()? } else { d.pred_opt()? };
+            scanned += 1;
+            if scanned > MAX_SCAN_DAYS {
+                return None;
+            }
+            if self.is_working(d) {
+                left -= 1;
+            }
+        }
+        Some(d)
+    }
+
     /// Last working day of a task that starts on `start` (moved forward to
     /// the next working day if needed) and lasts `duration` working days.
     ///
@@ -260,6 +294,30 @@ mod tests {
         assert_eq!(cal.working_days(d(2026, 11, 13), d(2026, 11, 2)), 0);
         let every = Calendar::every_day();
         assert_eq!(every.working_days(d(2026, 11, 2), d(2026, 11, 8)), 7);
+    }
+
+    #[test]
+    fn shifting_and_prev() {
+        let cal = at_christmas();
+        // Wed 23 Dec + 1 working day = Thu 24; + 2 = Mon 28 (25, 26, 27 off).
+        assert_eq!(
+            cal.shift_working_days(d(2026, 12, 23), 1),
+            Some(d(2026, 12, 24))
+        );
+        assert_eq!(
+            cal.shift_working_days(d(2026, 12, 23), 2),
+            Some(d(2026, 12, 28))
+        );
+        assert_eq!(
+            cal.shift_working_days(d(2026, 12, 28), -1),
+            Some(d(2026, 12, 24))
+        );
+        assert_eq!(
+            cal.shift_working_days(d(2026, 12, 27), 0),
+            Some(d(2026, 12, 27))
+        );
+        assert_eq!(cal.prev_working_day(d(2026, 12, 27)), Some(d(2026, 12, 24)));
+        assert_eq!(cal.prev_working_day(d(2026, 12, 23)), Some(d(2026, 12, 23)));
     }
 
     #[test]
