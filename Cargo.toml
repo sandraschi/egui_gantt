@@ -1,0 +1,29 @@
+[package]
+name = "egui_gantt"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90"
+license = "MIT OR Apache-2.0"
+description = "Interactive Gantt chart widget for egui: working-day calendar, dependency arrows, critical path, baselines."
+repository = "https://github.com/sandraschi/egui_gantt"
+readme = "README.md"
+keywords = ["egui", "gantt", "timeline", "scheduling", "widget"]
+categories = ["gui", "visualization"]
+include = ["src/**", "examples/**", "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+
+[dependencies]
+egui = "0.37"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+
+[dev-dependencies]
+eframe = "0.37"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
