@@ -2,3 +2,7 @@ target/
 *.bak
 *.bak.*
 shots/
+
+# editor and agent backup files
+*.bak-*
+*.bak_*
